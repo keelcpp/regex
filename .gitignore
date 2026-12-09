@@ -1,0 +1,7 @@
+build/
+_deps/
+.vs/
+*.user
+*.pdb
+.cache/
+compile_commands.json

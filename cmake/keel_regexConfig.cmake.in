@@ -1,0 +1,10 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(keel)
+
+include("${CMAKE_CURRENT_LIST_DIR}/keel_regexTargets.cmake")
+if(TARGET keel::keel_regex AND NOT TARGET keel::regex)
+    add_library(keel::regex ALIAS keel::keel_regex)
+endif()
+check_required_components(keel_regex)
