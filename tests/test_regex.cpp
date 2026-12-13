@@ -71,13 +71,16 @@ void test_escapes_and_classes() {
     CHECK(nwb.is_match("scatter"));
     CHECK(!nwb.is_match("a cat sat"));
 
-    auto lead_rbracket = must_compile("^[]a]+$");
-    CHECK(lead_rbracket.is_match("]a]]"));
-    CHECK(!lead_rbracket.is_match("]b"));
+    auto escaped_rbracket = must_compile(R"(^[\]a]+$)");
+    CHECK(escaped_rbracket.is_match("]a]]"));
+    CHECK(!escaped_rbracket.is_match("]b"));
 
-    auto neg_rbracket = must_compile("^[^]a]+$");
-    CHECK(neg_rbracket.is_match("xyz"));
-    CHECK(!neg_rbracket.is_match("x]z"));
+    auto empty_class = must_compile("[]");
+    CHECK(!empty_class.is_match("a"));
+    CHECK(!empty_class.is_match(""));
+
+    auto empty_neg_class = must_compile("^[^]+$");
+    CHECK(empty_neg_class.is_match("a\nb\rc"));
 
     auto trail_dash = must_compile("^[a-]+$");
     CHECK(trail_dash.is_match("a-a-"));
@@ -87,13 +90,13 @@ void test_escapes_and_classes() {
     auto lit_lbracket = must_compile("^[a[b]+$");
     CHECK(lit_lbracket.is_match("a[b"));
 
-    auto posix = must_compile("^[[:alpha:]]+[[:digit:]]+[[:space:]][[:xdigit:]]+[[:punct:]][[:blank:]]$");
-    CHECK(posix.is_match("Abc123\nDEAD!\t"));
-    CHECK(!posix.is_match("Abc123\nXYZ!\t"));
+    auto ecma_escapes = must_compile(R"(^\cA\u0041\0$)");
+    CHECK(ecma_escapes.is_match(keel::StringRef("\x01" "A\0", 3u)));
 
-    auto posix_word = must_compile("^[[:word:]]+$");
-    CHECK(posix_word.is_match("abc_123"));
-    CHECK(!posix_word.is_match("abc-123"));
+    keel::regex::RegexOptions ml_cr_opts{};
+    ml_cr_opts.multiline = true;
+    CHECK(must_compile("^b$", ml_cr_opts).is_match("a\rb\rc"));
+    CHECK(!must_compile("a.b").is_match("a\rb"));
 }
 
 void test_groups_quantifiers_and_backrefs() {
@@ -156,6 +159,15 @@ void test_groups_quantifiers_and_backrefs() {
     CHECK(mep.has_value());
     CHECK(mep->captures[1].matched);
     CHECK(mep->captures[1].length() == 0u);
+
+    auto opt_empty = must_compile("(a*)?");
+    auto moe = opt_empty.find("");
+    CHECK(moe.has_value());
+    CHECK(!moe->captures[1].matched);
+
+    auto named_bref = must_compile(R"((?<w>[a-z]+)=\k<w>)");
+    CHECK(named_bref.is_match("foo=foo"));
+    CHECK(!named_bref.is_match("foo=bar"));
 }
 
 void test_lookarounds() {
@@ -190,6 +202,17 @@ void test_lookarounds() {
     CHECK(m4.has_value());
     CHECK(m4->full.start == 2u);
     CHECK(m4->full.end == 4u);
+
+    auto lb_alt = must_compile("(?<=(a|ba))c");
+    auto m5 = lb_alt.find("bac");
+    CHECK(m5.has_value());
+    CHECK(m5->captures[1].matched);
+    CHECK(m5->captures[1].start == 1u && m5->captures[1].end == 2u);
+
+    auto lb_lazy = must_compile("(?<=(a+?))b");
+    auto m6 = lb_lazy.find("aaab");
+    CHECK(m6.has_value());
+    CHECK(m6->captures[1].start == 2u && m6->captures[1].end == 3u);
 }
 
 void test_find_all_split_replace_and_helpers() {
@@ -215,7 +238,15 @@ void test_find_all_split_replace_and_helpers() {
 
     auto kv = must_compile(R"((?<key>\w+)=(\d+))");
     CHECK(kv.replace("x=10 y=20", "$<key>:$2") == "x:10 y:20");
-    CHECK(kv.replace("x=10 y=20", "[$&/$0/$$]", true) == "[x=10/x=10/$] y=20");
+    CHECK(kv.replace("x=10 y=20", "[$&/$0/$9/$$]", true) == "[x=10/$0/$9/$] y=20");
+
+    auto emp = must_compile("(?:)");
+    auto sp_empty = emp.split("");
+    CHECK(sp_empty.size() == 0u);
+    auto sp_ab = emp.split("ab");
+    CHECK(sp_ab.size() == 2u && sp_ab[0] == "a" && sp_ab[1] == "b");
+    auto sp_astar = must_compile("a*").split("aba");
+    CHECK(sp_astar.size() == 3u && sp_astar[0] == "" && sp_astar[1] == "b" && sp_astar[2] == "");
 
     auto mid = must_compile("mid");
     CHECK(mid.replace("premidpost", "$`|$'") == "prepre|postpost");
@@ -236,7 +267,11 @@ void test_errors_and_safety() {
     CHECK(keel::regex::Regex::compile(R"(\x4Z)").error().code == EC::InvalidEscape);
     CHECK(keel::regex::Regex::compile("(?").error().code == EC::UnexpectedEnd);
     CHECK(keel::regex::Regex::compile("(?<>a)").error().code == EC::InvalidGroup);
+    CHECK(keel::regex::Regex::compile("(?<x>a)(?<x>b)").error().code == EC::InvalidGroup);
+    CHECK(keel::regex::Regex::compile("^*").error().code == EC::InvalidQuantifier);
+    CHECK(keel::regex::Regex::compile("(?<=a)*").error().code == EC::InvalidQuantifier);
     CHECK(keel::regex::Regex::compile(R"(\1)").error().code == EC::InvalidBackref);
+    CHECK(keel::regex::Regex::compile(R"(\k<miss>)").error().code == EC::InvalidBackref);
     CHECK(!keel::regex::error_message(EC::InvalidGroup).empty());
 
     // Deep nesting guard

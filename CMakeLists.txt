@@ -125,6 +125,32 @@ if(KEEL_REGEX_BUILD_TESTS)
     endif()
     add_test(NAME test_regex COMMAND test_regex)
 
+    add_executable(test_regex_conformance tests/test_regex_conformance.cpp)
+    target_link_libraries(test_regex_conformance PRIVATE keel::regex)
+    if(COMMAND keel_enforce_guidelines)
+        keel_enforce_guidelines(test_regex_conformance
+            SCOPE ALL
+            BAN_STL ON
+            BAN_RAW_INTS ALL
+            BAN_RAW_FLOATS ALL
+            BAN_ARITHMETIC_STATIC_CAST ALL
+            ALLOW_STDEXCEPT OFF
+            WARNINGS ON
+            WARNINGS_AS_ERRORS ${KEEL_REGEX_WARNINGS_AS_ERRORS}
+        )
+    endif()
+    add_test(NAME test_regex_conformance COMMAND test_regex_conformance)
+
+    find_program(KEEL_REGEX_NODE_EXE node)
+    if(KEEL_REGEX_NODE_EXE)
+        add_test(
+            NAME test_verify_reference
+            COMMAND "${KEEL_REGEX_NODE_EXE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify_reference.mjs"
+                $<TARGET_FILE:test_regex_conformance>
+        )
+    endif()
+
     get_target_property(KEEL_CORE_INC_DIRS keel::keel INTERFACE_INCLUDE_DIRECTORIES)
     set(KEEL_CORE_INC_CLEAN "")
     foreach(IDIR IN LISTS KEEL_CORE_INC_DIRS)

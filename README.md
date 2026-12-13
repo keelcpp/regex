@@ -12,7 +12,7 @@ Zero-STL C++20 ECMAScript-compatible regular expression engine built exclusively
 
 - **Zero STL / No Exceptions**: Compiled `Regex` (`keel/regex.h`, `keel/regex/regex.h`) returns `keel::Result<Regex, RegexError>` with `RegexErrorCode`, byte `offset`, and `error_message()`.
 - **Compilation Flags (`RegexOptions`)**: Supports `ignore_case`, `multiline`, and `dot_all`, along with `capture_count()` and `named_groups()` (`(?<name>...)`).
-- **Matching, Splitting & Replacement**: `is_match`, `find`, `find_all`, `split` (all or `once`), and `replace` supporting `$&`, `$0`, `$1..$99`, `$<name>`, `` $` ``, `$'`, and `$$` templates.
+- **Matching, Splitting & Replacement**: `is_match`, `find`, `find_all`, `split` (all or `once`), and `replace` supporting ECMAScript `$&`, `$1..$99`, `$<name>`, `` $` ``, `$'`, and `$$` templates.
 - **Pattern Helpers**: `escape` for literal metacharacter escaping and `wildcard_to_regex` for `*` / `?` wildcard conversion.
 
 ## Quick Example
@@ -26,7 +26,7 @@ auto compiled = Regex::compile("(?<word>\\w+)-(\\d+)");
 if (compiled.is_ok()) {
     if (auto m = compiled->find("item-42")) {
         keel::String out = compiled->replace("item-42", "$<word>:$2");
-        (void)out;
+        keel::unused(out);
     }
 }
 ```

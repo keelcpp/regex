@@ -13,6 +13,11 @@ inline constexpr u32 kMaxBytecodeOps = 65536u;
 inline constexpr u32 kMaxCaptures = 255u;
 inline constexpr usize kMaxExecutionSteps = 1000000u;
 
+inline constexpr u8 kFlagIgnoreCase = 1u;
+inline constexpr u8 kFlagDotAll = 1u;
+inline constexpr u8 kFlagMultiline = 1u;
+inline constexpr u8 kFlagBackward = 2u;
+
 [[nodiscard]] inline Allocator *resolve_alloc(Allocator *alloc) noexcept {
     return alloc ? alloc : default_allocator();
 }
@@ -21,9 +26,13 @@ inline constexpr usize kMaxExecutionSteps = 1000000u;
     return is_ascii_alnum(c) || c == '_';
 }
 
+[[nodiscard]] constexpr bool is_line_terminator(char c) noexcept {
+    return c == '\n' || c == '\r';
+}
+
 enum class AstKind : u8 {
     Empty = 0u, Char, Any, Class, AnchorStart, AnchorEnd,
-    WordBoundary, NotWordBoundary, Backref, Concat, Alt, Group, Assert, Repeat,
+    WordBoundary, NotWordBoundary, Backref, NamedBackref, Concat, Alt, Group, Assert, Repeat,
 };
 
 struct CharBitmap {
@@ -82,8 +91,6 @@ struct AstNode {
     u32 index = 0u;
     u32 min_count = 0u;
     u32 max_count = 0u;
-    u32 min_len = 0u;
-    u32 max_len = 0u;
     u32 first_cap = 0u;
     u32 last_cap = 0u;
     AstNode *child = nullptr;
@@ -92,15 +99,12 @@ struct AstNode {
 };
 
 void apply_shorthand(CharBitmap &bm, char code) noexcept;
-[[nodiscard]] bool apply_posix_class(CharBitmap &bm, StringRef name, bool ignore_case) noexcept;
 [[nodiscard]] bool emit_program_ast(Program &prog, const AstNode *root, Arena &scratch);
 
 struct AssertMeta {
     AssertKind kind = AssertKind::LookaheadPos;
     u32 body_pc = 0u;
     u32 after_pc = 0u;
-    u32 min_len = 0u;
-    u32 max_len = 0u;
 };
 
 struct LoopMeta {

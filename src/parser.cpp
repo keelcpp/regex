@@ -4,19 +4,6 @@ namespace keel::regex::detail {
 
 namespace {
 
-[[nodiscard]] u32 sat_add_len(u32 a, u32 b) noexcept {
-    if (a == kUnboundedCount || b == kUnboundedCount) return kUnboundedCount;
-    const u64 sum = as<u64>(a) + as<u64>(b);
-    return (sum >= as<u64>(kUnboundedCount)) ? kUnboundedCount : as<u32>(sum);
-}
-
-[[nodiscard]] u32 sat_mul_len(u32 a, u32 b) noexcept {
-    if (a == 0u || b == 0u) return 0u;
-    if (a == kUnboundedCount || b == kUnboundedCount) return kUnboundedCount;
-    const u64 prod = as<u64>(a) * as<u64>(b);
-    return (prod >= as<u64>(kUnboundedCount)) ? kUnboundedCount : as<u32>(prod);
-}
-
 [[nodiscard]] u8 hex_val(char c) noexcept {
     if (c >= '0' && c <= '9') return as<u8>(c - '0');
     if (c >= 'a' && c <= 'f') return as<u8>(c - 'a' + 10);
@@ -45,11 +32,9 @@ struct Parser {
         fail((close == kInvalidIndex) ? RegexErrorCode::UnmatchedBrace : RegexErrorCode::InvalidQuantifier, off);
     }
 
-    [[nodiscard]] AstNode *make_node(AstKind kind, u32 min_l = 0u, u32 max_l = 0u) noexcept {
+    [[nodiscard]] AstNode *make_node(AstKind kind) noexcept {
         AstNode *n = ast_arena.create<AstNode>();
         n->kind = kind;
-        n->min_len = min_l;
-        n->max_len = max_l;
         return n;
     }
 
@@ -83,6 +68,34 @@ struct Parser {
         return true;
     }
 
+    [[nodiscard]] bool parse_unicode_byte(char &out_ch, usize err_off) noexcept {
+        if (pos + 4u > pat.size()) {
+            fail(RegexErrorCode::InvalidEscape, err_off);
+            return false;
+        }
+        for (usize i = 0u; i < 4u; ++i) {
+            if (!is_ascii_hex_digit(pat[pos + i])) {
+                fail(RegexErrorCode::InvalidEscape, err_off);
+                return false;
+            }
+        }
+        if (pat[pos] != '0' || pat[pos + 1u] != '0') {
+            fail(RegexErrorCode::InvalidEscape, err_off);
+            return false;
+        }
+        pos += 2u;
+        return parse_hex2(out_ch, err_off);
+    }
+
+    [[nodiscard]] bool parse_control_char(char &out_ch, usize err_off) noexcept {
+        if (pos >= pat.size() || !is_ascii_alpha(pat[pos])) {
+            fail(RegexErrorCode::InvalidEscape, err_off);
+            return false;
+        }
+        out_ch = as<char>(as<u8>(pat[pos++]) & 0x1Fu);
+        return true;
+    }
+
     [[nodiscard]] bool parse_class_escape(CharBitmap &bm, bool &is_short, char &out_ch) {
         const usize esc_off = pos - 1u;
         if (pos >= pat.size()) { fail(RegexErrorCode::UnmatchedBracket, esc_off); return false; }
@@ -99,8 +112,16 @@ struct Parser {
         case 'f': out_ch = '\f'; return true;
         case 'v': out_ch = '\v'; return true;
         case 'b': out_ch = '\b'; return true;
-        case '0': out_ch = '\0'; return true;
+        case '0':
+            if (pos < pat.size() && is_ascii_digit(pat[pos])) {
+                fail(RegexErrorCode::InvalidEscape, esc_off);
+                return false;
+            }
+            out_ch = '\0';
+            return true;
+        case 'c': return parse_control_char(out_ch, esc_off);
         case 'x': return parse_hex2(out_ch, esc_off);
+        case 'u': return parse_unicode_byte(out_ch, esc_off);
         default:
             if (!is_ascii_alnum(c)) { out_ch = c; return true; }
             fail(RegexErrorCode::InvalidEscape, esc_off);
@@ -116,24 +137,9 @@ struct Parser {
         if (pos >= pat.size()) { fail(RegexErrorCode::UnmatchedBracket, open_off); return nullptr; }
 
         CharBitmap bm{};
-        bool first_item = true;
         bool closed = false;
         while (pos < pat.size()) {
-            if (pat[pos] == ']' && !first_item) { ++pos; closed = true; break; }
-            first_item = false;
-
-            if (pat[pos] == '[' && pos + 1u < pat.size() && pat[pos + 1u] == ':') {
-                const usize posix_off = pos;
-                const usize end_posix = pat.find(":]", pos + 2u);
-                if (end_posix != kInvalidIndex) {
-                    if (!apply_posix_class(bm, pat.substr(pos + 2u, end_posix - (pos + 2u)), opts.ignore_case)) {
-                        fail(RegexErrorCode::InvalidRange, posix_off);
-                        return nullptr;
-                    }
-                    pos = end_posix + 2u;
-                    continue;
-                }
-            }
+            if (pat[pos] == ']') { ++pos; closed = true; break; }
 
             char ch = '\0';
             bool is_short = false;
@@ -148,10 +154,6 @@ struct Parser {
             if (pos + 1u < pat.size() && pat[pos] == '-' && pat[pos + 1u] != ']') {
                 if (is_short) { fail(RegexErrorCode::InvalidRange, item_off); return nullptr; }
                 ++pos;
-                if (pat[pos] == '[' && pos + 1u < pat.size() && pat[pos + 1u] == ':') {
-                    fail(RegexErrorCode::InvalidRange, item_off);
-                    return nullptr;
-                }
                 char hi = '\0';
                 bool hi_short = false;
                 if (pat[pos] == '\\') {
@@ -171,7 +173,7 @@ struct Parser {
 
         if (!closed) { fail(RegexErrorCode::UnmatchedBracket, open_off); return nullptr; }
         if (negated) bm.negate();
-        AstNode *n = make_node(AstKind::Class, 1u, 1u);
+        AstNode *n = make_node(AstKind::Class);
         n->index = intern_class(bm);
         return n;
     }
@@ -182,41 +184,89 @@ struct Parser {
         const char c = pat[pos++];
         switch (c) {
         case 'd': case 'D': case 'w': case 'W': case 's': case 'S': {
-            AstNode *n = make_node(AstKind::Class, 1u, 1u);
+            AstNode *n = make_node(AstKind::Class);
             n->index = shorthand_class_id(c);
             return n;
         }
         case 'b': return make_node(AstKind::WordBoundary);
         case 'B': return make_node(AstKind::NotWordBoundary);
-        case 'n': case 'r': case 't': case 'f': case 'v': case '0': {
-            AstNode *n = make_node(AstKind::Char, 1u, 1u);
+        case 'n': case 'r': case 't': case 'f': case 'v': {
+            AstNode *n = make_node(AstKind::Char);
             n->ch = (c == 'n') ? '\n' : (c == 'r') ? '\r' : (c == 't') ? '\t'
-                  : (c == 'f') ? '\f' : (c == 'v') ? '\v' : '\0';
+                  : (c == 'f') ? '\f' : '\v';
+            return n;
+        }
+        case '0': {
+            if (pos < pat.size() && is_ascii_digit(pat[pos])) {
+                fail(RegexErrorCode::InvalidEscape, esc_off);
+                return nullptr;
+            }
+            AstNode *n = make_node(AstKind::Char);
+            n->ch = '\0';
+            return n;
+        }
+        case 'c': {
+            char val = '\0';
+            if (!parse_control_char(val, esc_off)) return nullptr;
+            AstNode *n = make_node(AstKind::Char);
+            n->ch = val;
             return n;
         }
         case 'x': {
             char val = '\0';
             if (!parse_hex2(val, esc_off)) return nullptr;
-            AstNode *n = make_node(AstKind::Char, 1u, 1u);
+            AstNode *n = make_node(AstKind::Char);
             n->ch = val;
+            return n;
+        }
+        case 'u': {
+            char val = '\0';
+            if (!parse_unicode_byte(val, esc_off)) return nullptr;
+            AstNode *n = make_node(AstKind::Char);
+            n->ch = val;
+            return n;
+        }
+        case 'k': {
+            if (pos >= pat.size() || pat[pos] != '<') {
+                fail(RegexErrorCode::InvalidEscape, esc_off);
+                return nullptr;
+            }
+            ++pos;
+            const usize name_start = pos;
+            if (pos >= pat.size() || (!is_ascii_alpha(pat[pos]) && pat[pos] != '_')) {
+                fail(RegexErrorCode::InvalidBackref, esc_off);
+                return nullptr;
+            }
+            ++pos;
+            while (pos < pat.size() && (is_ascii_alnum(pat[pos]) || pat[pos] == '_')) ++pos;
+            const usize name_len = pos - name_start;
+            if (pos >= pat.size() || pat[pos] != '>') {
+                fail(RegexErrorCode::InvalidBackref, esc_off);
+                return nullptr;
+            }
+            ++pos;
+            AstNode *n = make_node(AstKind::NamedBackref);
+            n->index = as<u32>(name_start);
+            n->min_count = as<u32>(name_len);
+            n->max_count = as<u32>(esc_off);
             return n;
         }
         default:
             if (c >= '1' && c <= '9') {
                 u32 num = as<u32>(c - '0');
-                if (num > groups_seen) { fail(RegexErrorCode::InvalidBackref, esc_off); return nullptr; }
                 while (pos < pat.size() && is_ascii_digit(pat[pos])) {
-                    const u32 cand = num * 10u + as<u32>(pat[pos] - '0');
-                    if (cand > groups_seen) break;
-                    num = cand;
+                    if (num <= kMaxCaptures) {
+                        num = num * 10u + as<u32>(pat[pos] - '0');
+                    }
                     ++pos;
                 }
-                AstNode *n = make_node(AstKind::Backref, 0u, kUnboundedCount);
+                AstNode *n = make_node(AstKind::Backref);
                 n->index = num;
+                n->max_count = as<u32>(esc_off);
                 return n;
             }
             if (!is_ascii_alnum(c)) {
-                AstNode *n = make_node(AstKind::Char, 1u, 1u);
+                AstNode *n = make_node(AstKind::Char);
                 n->ch = c;
                 return n;
             }
@@ -261,6 +311,12 @@ struct Parser {
                     }
                     const StringRef gname = pat.substr(name_start, pos - name_start);
                     ++pos;
+                    for (usize k = 0u; k < prog.named_groups.size(); ++k) {
+                        if (prog.named_groups[k].name.as_ref() == gname) {
+                            fail(RegexErrorCode::InvalidGroup, open_off);
+                            return nullptr;
+                        }
+                    }
                     if (groups_seen >= kMaxCaptures) { fail(RegexErrorCode::ComplexityLimit, open_off); return nullptr; }
                     cap_idx = ++groups_seen;
                     prog.named_groups.emplace_back(String::from(gname, prog_alloc), as<usize>(cap_idx));
@@ -280,9 +336,7 @@ struct Parser {
         if (pos >= pat.size() || pat[pos] != ')') { fail(RegexErrorCode::UnmatchedParen, open_off); return nullptr; }
         ++pos;
 
-        AstNode *n = make_node(is_assert ? AstKind::Assert : AstKind::Group,
-                               is_assert ? 0u : inner->min_len,
-                               is_assert ? 0u : inner->max_len);
+        AstNode *n = make_node(is_assert ? AstKind::Assert : AstKind::Group);
         n->assert_kind = akind;
         n->index = cap_idx;
         n->child = inner;
@@ -334,12 +388,12 @@ struct Parser {
             return nullptr;
         case '^': return make_node(AstKind::AnchorStart);
         case '$': return make_node(AstKind::AnchorEnd);
-        case '.': return make_node(AstKind::Any, 1u, 1u);
+        case '.': return make_node(AstKind::Any);
         case '[': return parse_class();
         case '(': return parse_group(depth);
         case '\\': return parse_escape();
         default: {
-            AstNode *n = make_node(AstKind::Char, 1u, 1u);
+            AstNode *n = make_node(AstKind::Char);
             n->ch = c;
             return n;
         }
@@ -351,7 +405,16 @@ struct Parser {
         if (!atom || has_error() || pos >= pat.size()) return atom;
         const char q = pat[pos];
         if (q != '*' && q != '+' && q != '?' && q != '{') return atom;
-        const usize q_off = pos++;
+        const usize q_off = pos;
+        if (atom->kind == AstKind::AnchorStart || atom->kind == AstKind::AnchorEnd ||
+            atom->kind == AstKind::WordBoundary || atom->kind == AstKind::NotWordBoundary ||
+            (atom->kind == AstKind::Assert &&
+             (atom->assert_kind == AssertKind::LookbehindPos ||
+              atom->assert_kind == AssertKind::LookbehindNeg))) {
+            fail(RegexErrorCode::InvalidQuantifier, q_off);
+            return nullptr;
+        }
+        ++pos;
         u32 min_c = 0u;
         u32 max_c = 0u;
         if (q == '*') { min_c = 0u; max_c = kUnboundedCount; }
@@ -361,11 +424,7 @@ struct Parser {
 
         bool greedy = true;
         if (pos < pat.size() && pat[pos] == '?') { greedy = false; ++pos; }
-        AstNode *rep = make_node(AstKind::Repeat,
-                                 sat_mul_len(atom->min_len, min_c),
-                                 (max_c == kUnboundedCount)
-                                     ? (atom->max_len == 0u ? 0u : kUnboundedCount)
-                                     : sat_mul_len(atom->max_len, max_c));
+        AstNode *rep = make_node(AstKind::Repeat);
         rep->child = atom;
         rep->min_count = min_c;
         rep->max_count = max_c;
@@ -395,8 +454,6 @@ struct Parser {
         cat->items = parts.data();
         cat->item_count = parts.size();
         for (usize i = 0u; i < parts.size(); ++i) {
-            cat->min_len = sat_add_len(cat->min_len, parts[i]->min_len);
-            cat->max_len = sat_add_len(cat->max_len, parts[i]->max_len);
             merge_caps(cat, parts[i]);
         }
         return cat;
@@ -412,15 +469,43 @@ struct Parser {
             ++pos;
         }
         if (branches.size() == 1u) return branches[0];
-        AstNode *alt = make_node(AstKind::Alt, branches[0]->min_len, branches[0]->max_len);
+        AstNode *alt = make_node(AstKind::Alt);
         alt->items = branches.data();
         alt->item_count = branches.size();
         for (usize i = 0u; i < branches.size(); ++i) {
-            alt->min_len = keel::min(alt->min_len, branches[i]->min_len);
-            alt->max_len = keel::max(alt->max_len, branches[i]->max_len);
             merge_caps(alt, branches[i]);
         }
         return alt;
+    }
+
+    void resolve_backrefs(AstNode *n) noexcept {
+        if (!n || has_error()) return;
+        if (n->kind == AstKind::Backref) {
+            if (n->index == 0u || n->index > groups_seen) {
+                fail(RegexErrorCode::InvalidBackref, as<usize>(n->max_count));
+                return;
+            }
+            n->max_count = 0u;
+            return;
+        }
+        if (n->kind == AstKind::NamedBackref) {
+            const StringRef gname = pat.substr(as<usize>(n->index), as<usize>(n->min_count));
+            for (usize k = 0u; k < prog.named_groups.size(); ++k) {
+                if (prog.named_groups[k].name.as_ref() == gname) {
+                    n->kind = AstKind::Backref;
+                    n->index = as<u32>(prog.named_groups[k].group_index);
+                    n->min_count = 0u;
+                    n->max_count = 0u;
+                    return;
+                }
+            }
+            fail(RegexErrorCode::InvalidBackref, as<usize>(n->max_count));
+            return;
+        }
+        if (n->child) resolve_backrefs(n->child);
+        for (usize i = 0u; i < n->item_count; ++i) {
+            resolve_backrefs(n->items[i]);
+        }
     }
 };
 
@@ -439,6 +524,8 @@ Result<UniquePtr<Program>, RegexError> compile_program(
     AstNode *root = parser.parse_alt(0u);
     if (parser.has_error()) return parser.err;
     if (parser.pos < pattern.size()) return RegexError{RegexErrorCode::UnmatchedParen, parser.pos};
+    parser.resolve_backrefs(root);
+    if (parser.has_error()) return parser.err;
 
     prog->capture_count = as<usize>(parser.groups_seen);
     if (!emit_program_ast(*prog, root, scratch.arena())) {

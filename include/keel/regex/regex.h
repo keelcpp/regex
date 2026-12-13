@@ -147,7 +147,7 @@ public:
         bool once = false,
         Allocator *alloc = default_allocator()) const;
 
-    /// Replaces pattern matches in `text` using `replacement` template (`$&`, `$0`, `$1..$99`, `$<name>`, `` $` ``, `$'`, `$$`).
+    /// Replaces pattern matches in `text` using ECMAScript `replacement` template (`$&`, `$1..$99`, `$<name>`, `` $` ``, `$'`, `$$`).
     [[nodiscard]] String replace(
         StringRef text,
         StringRef replacement,

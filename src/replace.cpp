@@ -13,37 +13,6 @@ void apply_shorthand(CharBitmap &bm, char code) noexcept {
     }
 }
 
-bool apply_posix_class(CharBitmap &bm, StringRef name, bool ignore_case) noexcept {
-    u32 kind = kUnboundedCount;
-    static constexpr StringRef kNames[] = {
-        "alpha", "digit", "alnum", "space", "upper",
-        "lower", "xdigit", "punct", "word", "blank"
-    };
-    for (u32 i = 0u; i < 10u; ++i) {
-        if (name == kNames[i]) { kind = i; break; }
-    }
-    if (kind == kUnboundedCount) return false;
-    for (u32 b = 0u; b < 256u; ++b) {
-        const char ch = as<char>(b);
-        bool ok = false;
-        switch (kind) {
-        case 0u: ok = is_ascii_alpha(ch); break;
-        case 1u: ok = is_ascii_digit(ch); break;
-        case 2u: ok = is_ascii_alnum(ch); break;
-        case 3u: ok = is_ascii_space(ch); break;
-        case 4u: ok = is_ascii_upper(ch); break;
-        case 5u: ok = is_ascii_lower(ch); break;
-        case 6u: ok = is_ascii_hex_digit(ch); break;
-        case 7u: ok = is_ascii_punct(ch); break;
-        case 8u: ok = is_word_byte(ch); break;
-        case 9u: ok = is_ascii_blank(ch); break;
-        default: break;
-        }
-        if (ok) bm.set_folded(ch, ignore_case);
-    }
-    return true;
-}
-
 namespace {
 
 [[nodiscard]] bool is_always_start_anchored(const AstNode *n) noexcept {
@@ -75,48 +44,56 @@ struct Emitter {
         return pc;
     }
 
-    void emit_node(const AstNode *n) {
+    void emit_node(const AstNode *n, bool backward = false) {
         if (!n || overflowed) return;
-        const u8 icase = prog.opts.ignore_case ? 1u : 0u;
+        const u8 icase = prog.opts.ignore_case ? kFlagIgnoreCase : 0u;
+        const u8 bw = backward ? kFlagBackward : 0u;
         switch (n->kind) {
         case AstKind::Empty: break;
-        case AstKind::Char: emit(Instr{Op::Char, icase, n->ch, 0u, 0u}); break;
-        case AstKind::Any: emit(Instr{Op::Any, prog.opts.dot_all ? 1u : 0u, '\0', 0u, 0u}); break;
-        case AstKind::Class: emit(Instr{Op::Class, 0u, '\0', n->index, 0u}); break;
-        case AstKind::AnchorStart: emit(Instr{Op::AnchorStart, prog.opts.multiline ? 1u : 0u, '\0', 0u, 0u}); break;
-        case AstKind::AnchorEnd: emit(Instr{Op::AnchorEnd, prog.opts.multiline ? 1u : 0u, '\0', 0u, 0u}); break;
+        case AstKind::Char: emit(Instr{Op::Char, as<u8>(icase | bw), n->ch, 0u, 0u}); break;
+        case AstKind::Any: emit(Instr{Op::Any, as<u8>((prog.opts.dot_all ? kFlagDotAll : 0u) | bw), '\0', 0u, 0u}); break;
+        case AstKind::Class: emit(Instr{Op::Class, bw, '\0', n->index, 0u}); break;
+        case AstKind::AnchorStart: emit(Instr{Op::AnchorStart, prog.opts.multiline ? kFlagMultiline : 0u, '\0', 0u, 0u}); break;
+        case AstKind::AnchorEnd: emit(Instr{Op::AnchorEnd, prog.opts.multiline ? kFlagMultiline : 0u, '\0', 0u, 0u}); break;
         case AstKind::WordBoundary: emit(Instr{Op::WordBoundary, 0u, '\0', 0u, 0u}); break;
         case AstKind::NotWordBoundary: emit(Instr{Op::NotWordBoundary, 0u, '\0', 0u, 0u}); break;
-        case AstKind::Backref: emit(Instr{Op::Backref, icase, '\0', n->index, 0u}); break;
+        case AstKind::Backref: emit(Instr{Op::Backref, as<u8>(icase | bw), '\0', n->index, 0u}); break;
+        case AstKind::NamedBackref: break;
         case AstKind::Concat:
-            for (usize i = 0u; i < n->item_count; ++i) emit_node(n->items[i]);
+            if (!backward) {
+                for (usize i = 0u; i < n->item_count; ++i) emit_node(n->items[i], false);
+            } else {
+                for (usize i = n->item_count; i > 0u; --i) emit_node(n->items[i - 1u], true);
+            }
             break;
         case AstKind::Alt: {
             ArenaArray<u32> jump_ends(scratch);
             for (usize i = 0u; i + 1u < n->item_count; ++i) {
                 const u32 split_pc = emit(Instr{Op::Split, 0u, '\0', 0u, 0u});
                 prog.code[split_pc].arg0 = as<u32>(prog.code.size());
-                emit_node(n->items[i]);
+                emit_node(n->items[i], backward);
                 jump_ends.push_back(emit(Instr{Op::Jump, 0u, '\0', 0u, 0u}));
                 prog.code[split_pc].arg1 = as<u32>(prog.code.size());
             }
-            emit_node(n->items[n->item_count - 1u]);
+            emit_node(n->items[n->item_count - 1u], backward);
             const u32 end_pc = as<u32>(prog.code.size());
             for (usize i = 0u; i < jump_ends.size(); ++i) prog.code[jump_ends[i]].arg0 = end_pc;
             break;
         }
         case AstKind::Group:
-            if (n->index != 0u) emit(Instr{Op::SaveStart, 0u, '\0', n->index, 0u});
-            emit_node(n->child);
-            if (n->index != 0u) emit(Instr{Op::SaveEnd, 0u, '\0', n->index, 0u});
+            if (n->index != 0u) emit(Instr{backward ? Op::SaveEnd : Op::SaveStart, bw, '\0', n->index, 0u});
+            emit_node(n->child, backward);
+            if (n->index != 0u) emit(Instr{backward ? Op::SaveStart : Op::SaveEnd, bw, '\0', n->index, 0u});
             break;
         case AstKind::Assert: {
+            const bool child_backward =
+                (n->assert_kind == AssertKind::LookbehindPos || n->assert_kind == AssertKind::LookbehindNeg);
             const u32 aid = as<u32>(prog.asserts.size());
-            prog.asserts.push_back(AssertMeta{n->assert_kind, 0u, 0u, n->child->min_len, n->child->max_len});
+            prog.asserts.push_back(AssertMeta{n->assert_kind, 0u, 0u});
             emit(Instr{Op::AssertBegin, 0u, '\0', aid, 0u});
             const u32 jump_after = emit(Instr{Op::Jump, 0u, '\0', 0u, 0u});
             const u32 body_pc = as<u32>(prog.code.size());
-            emit_node(n->child);
+            emit_node(n->child, child_backward);
             emit(Instr{Op::AssertEnd, 0u, '\0', 0u, 0u});
             const u32 after_pc = as<u32>(prog.code.size());
             prog.code[jump_after].arg0 = after_pc;
@@ -126,16 +103,7 @@ struct Emitter {
         }
         case AstKind::Repeat: {
             if (n->max_count == 0u) break;
-            if (n->min_count == 1u && n->max_count == 1u) { emit_node(n->child); break; }
-            if (n->min_count == 0u && n->max_count == 1u) {
-                const u32 split_pc = emit(Instr{Op::Split, 0u, '\0', 0u, 0u});
-                const u32 body_pc = as<u32>(prog.code.size());
-                emit_node(n->child);
-                const u32 after_pc = as<u32>(prog.code.size());
-                prog.code[split_pc].arg0 = n->greedy ? body_pc : after_pc;
-                prog.code[split_pc].arg1 = n->greedy ? after_pc : body_pc;
-                break;
-            }
+            if (n->min_count == 1u && n->max_count == 1u) { emit_node(n->child, backward); break; }
             const u32 lid = as<u32>(prog.loops.size());
             prog.loops.push_back(LoopMeta{
                 n->min_count, n->max_count, 0u, 0u, n->first_cap, n->last_cap, n->greedy});
@@ -145,7 +113,7 @@ struct Emitter {
             if (n->first_cap != 0u && n->last_cap >= n->first_cap) {
                 emit(Instr{Op::ResetCaptures, 0u, '\0', n->first_cap, n->last_cap});
             }
-            emit_node(n->child);
+            emit_node(n->child, backward);
             emit(Instr{Op::LoopStep, 0u, '\0', lid, check_pc});
             const u32 after_pc = as<u32>(prog.code.size());
             prog.loops[lid].body_pc = body_pc;
@@ -207,7 +175,7 @@ void expand_replacement(
         if (next == '$') {
             out.push_back('$');
             i += 2u;
-        } else if (next == '&' || next == '0') {
+        } else if (next == '&') {
             append_capture(out, text, caps[0]);
             i += 2u;
         } else if (next == '`') {
@@ -217,7 +185,7 @@ void expand_replacement(
             out.append(text.substr(caps[0].end));
             i += 2u;
         } else if (next == '<') {
-            const usize close = rep.find('>', i + 2u);
+            const usize close = named.empty() ? kInvalidIndex : rep.find('>', i + 2u);
             if (close == kInvalidIndex) {
                 out.append("$<");
                 i += 2u;
@@ -234,6 +202,18 @@ void expand_replacement(
                 }
                 i = close + 1u;
             }
+        } else if (next == '0') {
+            if (i + 2u < rep.size() && rep[i + 2u] >= '1' && rep[i + 2u] <= '9') {
+                const usize d2 = as<usize>(rep[i + 2u] - '0');
+                if (d2 < caps.size()) {
+                    append_capture(out, text, caps[d2]);
+                    i += 3u;
+                    continue;
+                }
+            }
+            out.push_back('$');
+            out.push_back('0');
+            i += 2u;
         } else if (next >= '1' && next <= '9') {
             const usize d1 = as<usize>(next - '0');
             if (i + 2u < rep.size() && is_ascii_digit(rep[i + 2u])) {
@@ -245,11 +225,17 @@ void expand_replacement(
                     append_capture(out, text, caps[d1]);
                     i += 2u;
                 } else {
+                    out.push_back('$');
+                    out.push_back(next);
+                    out.push_back(rep[i + 2u]);
                     i += 3u;
                 }
             } else {
                 if (d1 < caps.size()) {
                     append_capture(out, text, caps[d1]);
+                } else {
+                    out.push_back('$');
+                    out.push_back(next);
                 }
                 i += 2u;
             }
@@ -284,18 +270,32 @@ Array<StringRef> Regex::split(StringRef text, bool once, Allocator *alloc) const
         return parts;
     }
 
-    usize pos = 0u;
-    usize prev = 0u;
-    while (pos <= text.size()) {
-        if (!detail::find_next_match(*m_prog, text, pos, caps, scratch.arena())) {
+    if (text.empty()) {
+        if (!detail::find_next_match(*m_prog, text, 0u, caps, scratch.arena())) {
+            parts.push_back(text);
+        }
+        return parts;
+    }
+
+    usize p = 0u;
+    usize q = 0u;
+    while (q < text.size()) {
+        if (!detail::find_next_match(*m_prog, text, q, caps, scratch.arena())) {
             break;
         }
         const CaptureSpan full = caps[0];
-        parts.push_back(text.substr(prev, full.start - prev));
-        prev = full.end;
-        pos = (full.length() == 0u) ? (full.end + 1u) : full.end;
+        if (full.start >= text.size()) {
+            break;
+        }
+        if (full.end == p) {
+            q = full.end + 1u;
+            continue;
+        }
+        parts.push_back(text.substr(p, full.start - p));
+        p = full.end;
+        q = p;
     }
-    parts.push_back(text.substr(prev));
+    parts.push_back(text.substr(p));
     return parts;
 }
 

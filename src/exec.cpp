@@ -50,8 +50,6 @@ struct AssertFrame {
     usize outer_sp = 0u;
     usize outer_choice_base = 0u;
     usize outer_undo_base = 0u;
-    usize cur_start = 0u;
-    usize max_start = 0u;
 };
 
 [[nodiscard]] bool match_char(char text_ch, char pat_ch, bool ignore_case) noexcept {
@@ -60,9 +58,20 @@ struct AssertFrame {
     return to_ascii_lower(text_ch) == to_ascii_lower(pat_ch);
 }
 
-[[nodiscard]] bool match_backref(StringRef text, usize sp, CaptureSpan cap, bool ignore_case) noexcept {
+[[nodiscard]] bool match_backref(
+    StringRef text,
+    usize sp,
+    CaptureSpan cap,
+    bool ignore_case,
+    bool backward) noexcept {
     if (!cap.matched) return true;
     const usize len = cap.length();
+    if (backward) {
+        if (sp < len) return false;
+        const StringRef prev = text.substr(cap.start, len);
+        const StringRef cur = text.substr(sp - len, len);
+        return ignore_case ? cur.equals_ignore_ascii_case(prev) : (cur == prev);
+    }
     if (sp + len > text.size()) return false;
     const StringRef prev = text.substr(cap.start, len);
     const StringRef cur = text.substr(sp, len);
@@ -126,14 +135,6 @@ bool exec_at(
                     return true;
                 }
                 unwind_undo(af.outer_undo_base);
-                if (af.kind == AssertKind::LookbehindPos || af.kind == AssertKind::LookbehindNeg) {
-                    if (af.cur_start < af.max_start) {
-                        ++af.cur_start;
-                        pc = af.body_pc;
-                        sp = af.cur_start;
-                        return true;
-                    }
-                }
                 const AssertKind ak = af.kind;
                 const u32 after_pc = af.after_pc;
                 const usize outer_sp = af.outer_sp;
@@ -174,11 +175,6 @@ bool exec_at(
         case Op::AssertEnd: {
             KEEL_ASSERT(!assert_stack.empty());
             AssertFrame &af = assert_stack.back();
-            if ((af.kind == AssertKind::LookbehindPos || af.kind == AssertKind::LookbehindNeg) &&
-                sp != af.outer_sp) {
-                ok = false;
-                break;
-            }
             const AssertKind ak = af.kind;
             const u32 after_pc = af.after_pc;
             const usize outer_sp = af.outer_sp;
@@ -197,35 +193,70 @@ bool exec_at(
             break;
         }
 
-        case Op::Char:
-            if (sp < text.size() && match_char(text[sp], ins.ch, ins.flag != 0u)) {
-                ++sp;
-                ++pc;
+        case Op::Char: {
+            const bool backward = (ins.flag & kFlagBackward) != 0u;
+            const bool icase = (ins.flag & kFlagIgnoreCase) != 0u;
+            if (backward) {
+                if (sp > 0u && match_char(text[sp - 1u], ins.ch, icase)) {
+                    --sp;
+                    ++pc;
+                } else {
+                    ok = false;
+                }
             } else {
-                ok = false;
+                if (sp < text.size() && match_char(text[sp], ins.ch, icase)) {
+                    ++sp;
+                    ++pc;
+                } else {
+                    ok = false;
+                }
             }
             break;
+        }
 
-        case Op::Any:
-            if (sp < text.size() && (ins.flag != 0u || text[sp] != '\n')) {
-                ++sp;
-                ++pc;
+        case Op::Any: {
+            const bool backward = (ins.flag & kFlagBackward) != 0u;
+            const bool dot_all = (ins.flag & kFlagDotAll) != 0u;
+            if (backward) {
+                if (sp > 0u && (dot_all || !is_line_terminator(text[sp - 1u]))) {
+                    --sp;
+                    ++pc;
+                } else {
+                    ok = false;
+                }
             } else {
-                ok = false;
+                if (sp < text.size() && (dot_all || !is_line_terminator(text[sp]))) {
+                    ++sp;
+                    ++pc;
+                } else {
+                    ok = false;
+                }
             }
             break;
+        }
 
-        case Op::Class:
-            if (sp < text.size() && prog.classes[ins.arg0].test(as<u8>(text[sp]))) {
-                ++sp;
-                ++pc;
+        case Op::Class: {
+            const bool backward = (ins.flag & kFlagBackward) != 0u;
+            if (backward) {
+                if (sp > 0u && prog.classes[ins.arg0].test(as<u8>(text[sp - 1u]))) {
+                    --sp;
+                    ++pc;
+                } else {
+                    ok = false;
+                }
             } else {
-                ok = false;
+                if (sp < text.size() && prog.classes[ins.arg0].test(as<u8>(text[sp]))) {
+                    ++sp;
+                    ++pc;
+                } else {
+                    ok = false;
+                }
             }
             break;
+        }
 
         case Op::AnchorStart:
-            if (sp == 0u || (ins.flag != 0u && sp > 0u && text[sp - 1u] == '\n')) {
+            if (sp == 0u || ((ins.flag & kFlagMultiline) != 0u && sp > 0u && is_line_terminator(text[sp - 1u]))) {
                 ++pc;
             } else {
                 ok = false;
@@ -233,7 +264,7 @@ bool exec_at(
             break;
 
         case Op::AnchorEnd:
-            if (sp == text.size() || (ins.flag != 0u && sp < text.size() && text[sp] == '\n')) {
+            if (sp == text.size() || ((ins.flag & kFlagMultiline) != 0u && sp < text.size() && is_line_terminator(text[sp]))) {
                 ++pc;
             } else {
                 ok = false;
@@ -255,9 +286,12 @@ bool exec_at(
 
         case Op::Backref: {
             const u32 g = ins.arg0;
+            const bool backward = (ins.flag & kFlagBackward) != 0u;
+            const bool icase = (ins.flag & kFlagIgnoreCase) != 0u;
             const CaptureSpan cap = (g < out_caps.size()) ? out_caps[g] : CaptureSpan{};
-            if (match_backref(text, sp, cap, ins.flag != 0u)) {
-                sp += cap.length();
+            if (match_backref(text, sp, cap, icase, backward)) {
+                if (backward) sp -= cap.length();
+                else sp += cap.length();
                 ++pc;
             } else {
                 ok = false;
@@ -278,6 +312,10 @@ bool exec_at(
             const u32 g = ins.arg0;
             undo_trail.push_back(UndoEntry{UndoKind::CaptureStart, g, out_caps[g].start});
             out_caps[g].start = sp;
+            if ((ins.flag & kFlagBackward) != 0u) {
+                undo_trail.push_back(UndoEntry{UndoKind::CaptureMatched, g, out_caps[g].matched ? 1u : 0u});
+                out_caps[g].matched = true;
+            }
             ++pc;
             break;
         }
@@ -285,9 +323,11 @@ bool exec_at(
         case Op::SaveEnd: {
             const u32 g = ins.arg0;
             undo_trail.push_back(UndoEntry{UndoKind::CaptureEnd, g, out_caps[g].end});
-            undo_trail.push_back(UndoEntry{UndoKind::CaptureMatched, g, out_caps[g].matched ? 1u : 0u});
             out_caps[g].end = sp;
-            out_caps[g].matched = true;
+            if ((ins.flag & kFlagBackward) == 0u) {
+                undo_trail.push_back(UndoEntry{UndoKind::CaptureMatched, g, out_caps[g].matched ? 1u : 0u});
+                out_caps[g].matched = true;
+            }
             ++pc;
             break;
         }
@@ -354,30 +394,10 @@ bool exec_at(
 
         case Op::AssertBegin: {
             const AssertMeta &am = prog.asserts[ins.arg0];
-            if (am.kind == AssertKind::LookbehindPos || am.kind == AssertKind::LookbehindNeg) {
-                if (sp < as<usize>(am.min_len)) {
-                    if (am.kind == AssertKind::LookbehindPos) {
-                        ok = false;
-                    } else {
-                        pc = am.after_pc;
-                    }
-                    break;
-                }
-                const usize min_start = (am.max_len == kUnboundedCount || sp <= as<usize>(am.max_len))
-                                            ? 0u
-                                            : (sp - as<usize>(am.max_len));
-                const usize max_start = sp - as<usize>(am.min_len);
-                assert_stack.push_back(AssertFrame{
-                    am.kind, am.body_pc, am.after_pc, sp,
-                    choice_stack.size(), undo_trail.size(), min_start, max_start});
-                pc = am.body_pc;
-                sp = min_start;
-            } else {
-                assert_stack.push_back(AssertFrame{
-                    am.kind, am.body_pc, am.after_pc, sp,
-                    choice_stack.size(), undo_trail.size(), sp, sp});
-                pc = am.body_pc;
-            }
+            assert_stack.push_back(AssertFrame{
+                am.kind, am.body_pc, am.after_pc, sp,
+                choice_stack.size(), undo_trail.size()});
+            pc = am.body_pc;
             break;
         }
         }
