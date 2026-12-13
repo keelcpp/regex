@@ -256,7 +256,7 @@ bool exec_at(
         }
 
         case Op::AnchorStart:
-            if (sp == 0u || ((ins.flag & kFlagMultiline) != 0u && sp > 0u && is_line_terminator(text[sp - 1u]))) {
+            if (sp == 0u || ((ins.flag & kFlagMultiline) != 0u && is_line_terminator(text[sp - 1u]))) {
                 ++pc;
             } else {
                 ok = false;
