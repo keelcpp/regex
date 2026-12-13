@@ -240,6 +240,22 @@ void test_ecmascript_semantics() {
         auto sp_comma = must_compile(",").split("a,b,c", true);
         CHECK(sp_comma.size() == 2u && sp_comma[0] == "a" && sp_comma[1] == "b,c");
 
+        CHECK(emp.split("", true).empty());
+        auto sp_emp_once = emp.split("abc", true);
+        CHECK(sp_emp_once.size() == 2u && sp_emp_once[0] == "a" && sp_emp_once[1] == "bc");
+        auto sp_wb_once = must_compile(R"(\b)").split("122", true);
+        CHECK(sp_wb_once.size() == 1u && sp_wb_once[0] == "122");
+
+        // Additional Test262/V8 edge regressions
+        check_match_caps(__LINE__, "(?=(a))*", {}, "a", true, {{0u, 0u, true}, {0u, 0u, false}});
+        check_match_caps(__LINE__, "(?=(a))+", {}, "a", true, {{0u, 0u, true}, {0u, 1u, true}});
+        check_match_caps(__LINE__, "(?=(a)){2}", {}, "a", true, {{0u, 0u, true}, {0u, 1u, true}});
+        CHECK(must_compile("^[Z-a]+$", {.ignore_case = true}).is_match(R"(Z[\]^_`aAz)"));
+        check_match_caps(__LINE__, R"((?<=(\w+)\1)!)", {}, "abab!", true, {{4u, 5u, true}, {0u, 4u, true}});
+        check_match_caps(__LINE__, R"(([a-z])(?<=\1)b)", {}, "ab", true, {{0u, 2u, true}, {0u, 1u, true}});
+        check_match_caps(__LINE__, "((a)?)+", {}, "a", true, {{0u, 1u, true}, {0u, 1u, true}, {0u, 1u, true}});
+        check_match_caps(__LINE__, "((a)??)+", {}, "a", true, {{0u, 1u, true}, {0u, 1u, true}, {0u, 1u, true}});
+
         auto rep_re = must_compile("(a)(b)?");
         CHECK(rep_re.replace("a", "$0|$00|$01|$02|$1|$2|$12|$9|$<m>|$<") == "$0|$00|a||a||a2|$9|$<m>|$<");
 
@@ -372,7 +388,12 @@ void test_redos_corpus() {
         CHECK(!re.is_match(non_matching.as_ref()));
     }
     const u64 elapsed_ms = (monotonic_ns() - t0) / 1000000ULL;
-    CHECK(elapsed_ms < 500ULL);
+#if defined(NDEBUG)
+    constexpr u64 kMaxRedosMs = 500ULL;
+#else
+    constexpr u64 kMaxRedosMs = 3000ULL;
+#endif
+    CHECK(elapsed_ms < kMaxRedosMs);
 }
 
 void test_mutation_fuzzer() {
@@ -489,11 +510,21 @@ i32 run_eval_tsv() {
             out.append("BAD_INPUT\n");
             continue;
         }
+        const usize t4 = line.find('\t', t3 + 1u);
 
         const StringRef flags_str = line.substr(0u, t1);
         const StringRef pat_hex = line.substr(t1 + 1u, t2 - (t1 + 1u));
         const StringRef text_hex = line.substr(t2 + 1u, t3 - (t2 + 1u));
-        const StringRef rep_hex = line.substr(t3 + 1u);
+        const StringRef rep_hex = (t4 == kInvalidIndex) ? line.substr(t3 + 1u) : line.substr(t3 + 1u, t4 - (t3 + 1u));
+        usize start_pos = 0u;
+        if (t4 != kInvalidIndex) {
+            const StringRef sp_str = line.substr(t4 + 1u);
+            for (usize i = 0u; i < sp_str.size(); ++i) {
+                if (sp_str[i] >= '0' && sp_str[i] <= '9') {
+                    start_pos = start_pos * 10u + as<usize>(sp_str[i] - '0');
+                }
+            }
+        }
         if (!decode_hex(pat_hex, pat) || !decode_hex(text_hex, text) || !decode_hex(rep_hex, rep)) {
             out.append("BAD_HEX\n");
             continue;
@@ -563,6 +594,22 @@ i32 run_eval_tsv() {
 
         const String rep_once = re.replace(text.as_ref(), rep.as_ref(), true);
         append_hex(out, rep_once.as_ref());
+        out.push_back('\t');
+
+        auto m_at = re.find(text.as_ref(), start_pos);
+        if (!m_at.has_value()) {
+            out.push_back('-');
+        } else {
+            for (usize i = 0u; i < m_at->captures.size(); ++i) {
+                if (i > 0u) out.push_back('|');
+                const CaptureSpan &c = m_at->captures[i];
+                if (!c.matched) {
+                    out.append("-,-");
+                } else {
+                    format_into(out, "{},{}", c.start, c.end);
+                }
+            }
+        }
         out.push_back('\n');
 
         stdout_write(out.as_ref());

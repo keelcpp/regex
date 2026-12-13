@@ -113,7 +113,20 @@ const curated = [
   ["i", "(?<x>a)(?<y>b)\\k<y>\\k<x>", "AbBa", "$<x>$<y>"],
   ["", "(?:a*)+?", "aaa", "[$&]"],
   ["", "((a*)b?)*", "ab", "[$1|$2]"],
-  ["", "(?=(\\d+))\\d+\\1", "123123", "$1"],
+  ["", "(?=(\\d+))\\d+\\1", "123123", "$1", 0],
+
+  // Non-zero start_pos cases (lookbehind, anchors, multiline, word boundary)
+  ["", "(?<=a)b", "ab", "$&", 1],
+  ["", "^b", "ab", "$&", 1],
+  ["m", "^b", "a\nb", "$&", 1],
+  ["m", "^b", "a\nb", "$&", 2],
+  ["", "\\bb", "ab", "$&", 1],
+  ["", "\\bb", "a b", "$&", 1],
+  ["", "(?=(a))*", "a", "$1", 0],
+  ["", "(?<=(\\w+)\\1)!", "abab!", "$1", 3],
+  ["", "([a-z])(?<=\\1)b", "ab", "$1", 0],
+  ["", "((a)?)+", "a", "$1|$2", 0],
+  ["", "((a)??)+", "a", "$1|$2", 0],
 ];
 
 // Count capture groups in an AST-valid pattern (approx for non-escaped '(' that isn't '(?')
@@ -225,12 +238,13 @@ for (let i = 0; i < fuzzCount; i++) {
   let text = "";
   for (let k = 0; k < tlen; k++) text += textAlpha[nextInt(textAlpha.length)];
   const rep = repPool[nextInt(repPool.length)];
-  generated.push([flags, pat, text, rep]);
+  const startPos = tlen === 0 ? 0 : nextInt(tlen + 1);
+  generated.push([flags, pat, text, rep, startPos]);
 }
 
 const cases = [...curated, ...generated];
 const stdinPayload =
-  cases.map(([f, p, t, r]) => `${f}\t${toHex(p)}\t${toHex(t)}\t${toHex(r)}`).join("\n") + "\n";
+  cases.map(([f, p, t, r, sp = 0]) => `${f}\t${toHex(p)}\t${toHex(t)}\t${toHex(r)}\t${sp}`).join("\n") + "\n";
 
 const stdoutText = execFileSync(exePath, ["--eval-tsv"], {
   input: stdinPayload,
@@ -263,7 +277,7 @@ function jsFindAll(pat, flags, text) {
 
 let mismatches = 0;
 for (let i = 0; i < cases.length; i++) {
-  const [flags, pat, text, rep] = cases[i];
+  const [flags, pat, text, rep, startPos = 0] = cases[i];
   const line = outLines[i];
   const parts = line.split("\t");
   if (parts[0] !== "OK") {
@@ -273,7 +287,7 @@ for (let i = 0; i < cases.length; i++) {
     continue;
   }
 
-  const [, kIsMatch, kFind, kFindAll, kSplitHex, kRepAllHex, kRepOnceHex] = parts;
+  const [, kIsMatch, kFind, kFindAll, kSplitHex, kRepAllHex, kRepOnceHex, kFindAt] = parts;
 
   // 1. is_match & find (with captures)
   const reOnce = new RegExp(pat, flags + "d");
@@ -282,6 +296,17 @@ for (let i = 0; i < cases.length; i++) {
   let jFind = "-";
   if (jm) {
     jFind = jm.indices
+      .map((sp) => (sp ? `${sp[0]},${sp[1]}` : "-,-"))
+      .join("|");
+  }
+
+  // 1b. find(text, startPos) vs V8 global lastIndex = startPos
+  const reAt = new RegExp(pat, flags + "dg");
+  reAt.lastIndex = startPos;
+  const jmAt = reAt.exec(text);
+  let jFindAt = "-";
+  if (jmAt) {
+    jFindAt = jmAt.indices
       .map((sp) => (sp ? `${sp[0]},${sp[1]}` : "-,-"))
       .join("|");
   }
@@ -304,6 +329,7 @@ for (let i = 0; i < cases.length; i++) {
   const errMsgs = [];
   if (kIsMatch !== jIsMatch) errMsgs.push(`is_match keel=${kIsMatch} v8=${jIsMatch}`);
   if (kFind !== jFind) errMsgs.push(`find keel=${kFind} v8=${jFind}`);
+  if (kFindAt !== jFindAt) errMsgs.push(`find@${startPos} keel=${kFindAt} v8=${jFindAt}`);
   if (kFindAll !== jFindAll) errMsgs.push(`find_all keel=${kFindAll} v8=${jFindAll}`);
   if (kRepAll !== jRepAll) errMsgs.push(`rep_all keel=${JSON.stringify(kRepAll)} v8=${JSON.stringify(jRepAll)}`);
   if (kRepOnce !== jRepOnce) errMsgs.push(`rep_once keel=${JSON.stringify(kRepOnce)} v8=${JSON.stringify(jRepOnce)}`);

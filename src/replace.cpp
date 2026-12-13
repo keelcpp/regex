@@ -260,16 +260,6 @@ Array<StringRef> Regex::split(StringRef text, bool once, Allocator *alloc) const
     const usize ncaps = m_prog->capture_count + 1u;
     MutArrayRef<CaptureSpan> caps = scratch.arena().alloc_slice<CaptureSpan>(ncaps);
 
-    if (once) {
-        if (!detail::find_next_match(*m_prog, text, 0u, caps, scratch.arena())) {
-            parts.push_back(text);
-        } else {
-            parts.push_back(text.substr(0u, caps[0].start));
-            parts.push_back(text.substr(caps[0].end));
-        }
-        return parts;
-    }
-
     if (text.empty()) {
         if (!detail::find_next_match(*m_prog, text, 0u, caps, scratch.arena())) {
             parts.push_back(text);
@@ -294,6 +284,9 @@ Array<StringRef> Regex::split(StringRef text, bool once, Allocator *alloc) const
         parts.push_back(text.substr(p, full.start - p));
         p = full.end;
         q = p;
+        if (once) {
+            break;
+        }
     }
     parts.push_back(text.substr(p));
     return parts;
