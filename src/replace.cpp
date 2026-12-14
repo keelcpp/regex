@@ -157,31 +157,73 @@ void append_capture(String &out, StringRef text, CaptureSpan span) {
     }
 }
 
+void apply_preserve_case(String &out, usize start_off, StringRef matched) {
+    if (start_off >= out.size() || matched.empty()) return;
+    bool has_upper = false;
+    bool has_lower = false;
+    bool first_upper = false;
+    bool saw_alpha = false;
+    for (usize i = 0u; i < matched.size(); ++i) {
+        const char ch = matched[i];
+        if (is_ascii_upper(ch)) {
+            if (!saw_alpha) { first_upper = true; saw_alpha = true; }
+            has_upper = true;
+        } else if (is_ascii_lower(ch)) {
+            if (!saw_alpha) { first_upper = false; saw_alpha = true; }
+            has_lower = true;
+        }
+    }
+    if (!saw_alpha) return;
+    if (has_upper && !has_lower) {
+        for (usize i = start_off; i < out.size(); ++i) out[i] = to_ascii_upper(out[i]);
+    } else if (!has_upper && has_lower) {
+        for (usize i = start_off; i < out.size(); ++i) out[i] = to_ascii_lower(out[i]);
+    } else if (first_upper) {
+        usize k = start_off;
+        while (k < out.size() && !is_ascii_alpha(out[k])) ++k;
+        if (k < out.size()) {
+            out[k] = to_ascii_upper(out[k]);
+            for (usize i = k + 1u; i < out.size(); ++i) out[i] = to_ascii_lower(out[i]);
+        }
+    }
+}
+
 void expand_replacement(
     String &out,
     StringRef text,
     StringRef rep,
     ArrayRef<CaptureSpan> caps,
-    ArrayRef<NamedGroup> named) {
+    ArrayRef<NamedGroup> named,
+    bool matlab_mode,
+    bool preserve_case) {
+    const usize start_off = out.size();
     usize i = 0u;
     while (i < rep.size()) {
         const char c = rep[i];
+        if (matlab_mode && c == '\\' && i + 1u < rep.size()) {
+            const char nx = rep[i + 1u];
+            if (nx == '$' || nx == '\\') {
+                out.push_back(nx);
+                i += 2u;
+                continue;
+            }
+        }
         if (c != '$' || i + 1u >= rep.size()) {
             out.push_back(c);
             ++i;
             continue;
         }
         const char next = rep[i + 1u];
-        if (next == '$') {
+        if (!matlab_mode && next == '$') {
             out.push_back('$');
             i += 2u;
-        } else if (next == '&') {
+        } else if (!matlab_mode && next == '&') {
             append_capture(out, text, caps[0]);
             i += 2u;
-        } else if (next == '`') {
+        } else if (!matlab_mode && next == '`') {
             out.append(text.substr(0u, caps[0].start));
             i += 2u;
-        } else if (next == '\'') {
+        } else if (!matlab_mode && next == '\'') {
             out.append(text.substr(caps[0].end));
             i += 2u;
         } else if (next == '<') {
@@ -203,6 +245,11 @@ void expand_replacement(
                 i = close + 1u;
             }
         } else if (next == '0') {
+            if (matlab_mode) {
+                append_capture(out, text, caps[0]);
+                i += 2u;
+                continue;
+            }
             if (i + 2u < rep.size() && rep[i + 2u] >= '1' && rep[i + 2u] <= '9') {
                 const usize d2 = as<usize>(rep[i + 2u] - '0');
                 if (d2 < caps.size()) {
@@ -243,6 +290,9 @@ void expand_replacement(
             out.push_back('$');
             ++i;
         }
+    }
+    if (preserve_case && caps[0].matched && caps[0].end <= text.size()) {
+        apply_preserve_case(out, start_off, text.substr(caps[0].start, caps[0].length()));
     }
 }
 
@@ -297,6 +347,14 @@ String Regex::replace(
     StringRef replacement,
     bool once,
     Allocator *alloc) const {
+    return replace(text, replacement, ReplaceOptions{once, false, false, 0u}, alloc);
+}
+
+String Regex::replace(
+    StringRef text,
+    StringRef replacement,
+    ReplaceOptions opts,
+    Allocator *alloc) const {
     Allocator *mr = detail::resolve_alloc(alloc);
     if (!m_prog) {
         return String::from(text, mr);
@@ -311,20 +369,30 @@ String Regex::replace(
 
     usize pos = 0u;
     usize prev = 0u;
+    usize match_idx = 0u;
     while (pos <= text.size()) {
         if (!detail::find_next_match(*m_prog, text, pos, caps, scratch.arena())) {
             break;
         }
+        ++match_idx;
         const CaptureSpan full = caps[0];
+        if (opts.nth_occurrence > 0u && match_idx != opts.nth_occurrence) {
+            out.append(text.substr(prev, full.end - prev));
+            prev = full.end;
+            pos = (full.length() == 0u) ? (full.end + 1u) : full.end;
+            continue;
+        }
         out.append(text.substr(prev, full.start - prev));
         expand_replacement(
             out,
             text,
             replacement,
             ArrayRef<CaptureSpan>(caps.data(), ncaps),
-            m_prog->named_groups.as_ref());
+            m_prog->named_groups.as_ref(),
+            opts.matlab_mode,
+            opts.preserve_case);
         prev = full.end;
-        if (once) {
+        if (opts.once || opts.nth_occurrence > 0u) {
             break;
         }
         pos = (full.length() == 0u) ? (full.end + 1u) : full.end;

@@ -27,6 +27,19 @@ struct Parser {
 
     [[nodiscard]] bool has_error() const noexcept { return err.is_err(); }
     void fail(RegexErrorCode code, usize off) noexcept { if (!err.is_err()) err = RegexError{code, off}; }
+    void skip_free_spacing() noexcept {
+        if (!opts.free_spacing) return;
+        while (pos < pat.size()) {
+            const char c = pat[pos];
+            if (is_ascii_space(c)) {
+                ++pos;
+            } else if (c == '#') {
+                while (pos < pat.size() && pat[pos] != '\n') ++pos;
+            } else {
+                break;
+            }
+        }
+    }
     void fail_brace(usize off) noexcept {
         const usize close = pat.find('}', pos);
         fail((close == kInvalidIndex) ? RegexErrorCode::UnmatchedBrace : RegexErrorCode::InvalidQuantifier, off);
@@ -402,7 +415,9 @@ struct Parser {
 
     [[nodiscard]] AstNode *parse_repeat(u32 depth) {
         AstNode *atom = parse_atom(depth);
-        if (!atom || has_error() || pos >= pat.size()) return atom;
+        if (!atom || has_error()) return atom;
+        skip_free_spacing();
+        if (pos >= pat.size()) return atom;
         const char q = pat[pos];
         if (q != '*' && q != '+' && q != '?' && q != '{') return atom;
         const usize q_off = pos;
@@ -443,7 +458,9 @@ struct Parser {
 
     [[nodiscard]] AstNode *parse_concat(u32 depth) {
         ArenaArray<AstNode *> parts(ast_arena);
-        while (pos < pat.size() && pat[pos] != '|' && pat[pos] != ')') {
+        while (true) {
+            skip_free_spacing();
+            if (pos >= pat.size() || pat[pos] == '|' || pat[pos] == ')') break;
             AstNode *item = parse_repeat(depth);
             if (!item || has_error()) return nullptr;
             parts.push_back(item);

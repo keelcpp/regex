@@ -16,6 +16,16 @@ struct RegexOptions {
     bool ignore_case = false;
     bool multiline = false;
     bool dot_all = false;
+    bool free_spacing = false;
+    bool no_empty_match = false;
+};
+
+/// Options controlling replacement behavior in `Regex::replace`.
+struct ReplaceOptions {
+    bool once = false;
+    bool matlab_mode = false;
+    bool preserve_case = false;
+    usize nth_occurrence = 0u; ///< 0 = all matches (unless `once`); k >= 1 = replace only the k-th match.
 };
 
 /// Error categories reported when compiling a regular expression pattern.
@@ -152,6 +162,13 @@ public:
         StringRef text,
         StringRef replacement,
         bool once = false,
+        Allocator *alloc = default_allocator()) const;
+
+    /// Replaces pattern matches in `text` using explicit `ReplaceOptions`.
+    [[nodiscard]] String replace(
+        StringRef text,
+        StringRef replacement,
+        ReplaceOptions opts,
         Allocator *alloc = default_allocator()) const;
 
 private:

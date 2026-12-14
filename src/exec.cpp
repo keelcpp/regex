@@ -424,6 +424,9 @@ bool find_next_match(
     for (usize pos = from_pos; pos <= limit_pos; ++pos) {
         bool hit_limit = false;
         if (exec_at(prog, text, pos, out_caps, scratch_arena, hit_limit)) {
+            if (prog.opts.no_empty_match && out_caps[0].length() == 0u) {
+                continue;
+            }
             return true;
         }
         if (hit_limit) {
