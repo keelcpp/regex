@@ -1,6 +1,7 @@
 #include "keel/arena.h"
 #include "keel/format.h"
 #include "keel/io.h"
+#include "keel/memory_diag.h"
 #include "keel/regex.h"
 #include "keel/time.h"
 
@@ -393,7 +394,8 @@ void test_redos_corpus() {
 #else
     constexpr u64 kMaxRedosMs = 3000ULL;
 #endif
-    CHECK(elapsed_ms < kMaxRedosMs);
+    const u64 max_redos_ms = (memory_diagnostics_mode() >= MemoryDiagMode::FullVerify) ? 10000ULL : kMaxRedosMs;
+    CHECK(elapsed_ms < max_redos_ms);
 }
 
 void test_mutation_fuzzer() {
